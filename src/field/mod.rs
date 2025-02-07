@@ -37,11 +37,12 @@ pub enum Kind {
     VHT,
     Timestamp,
     VendorNamespace(Option<VendorNamespace>),
+    Unsupported(u8),
 }
 
 impl Kind {
-    pub fn new(value: u8) -> Result<Kind> {
-        Ok(match value {
+    pub fn new(value: u8) -> Kind {
+        match value {
             0 => Kind::TSFT,
             1 => Kind::Flags,
             2 => Kind::Rate,
@@ -65,10 +66,9 @@ impl Kind {
             20 => Kind::AMPDUStatus,
             21 => Kind::VHT,
             22 => Kind::Timestamp,
-            _ => {
-                return Err(Error::UnsupportedField);
-            }
-        })
+            30 => Kind::VendorNamespace(None),
+            n => Kind::Unsupported(n),
+        }
     }
 
     /// Returns the align value for the field.
@@ -169,19 +169,16 @@ impl Field for Header {
             present = cursor.read_u32::<LE>()?;
 
             if !vendor_namespace {
-                for bit in 0..29 {
+                for bit in 0..31 {
                     if present.is_bit_set(bit) {
-                        match Kind::new(present_count * 32 + bit) {
-                            Ok(kind) => {
-                                kinds.push(kind);
-                            }
-                            Err(Error::UnsupportedField) => {
-                                // Does not matter, we will just parse the ones we can
-                            }
-                            Err(e) => return Err(e),
-                        }
+                        kinds.push(Kind::new(present_count * 32 + bit));
                     }
                 }
+            }
+
+            // Radiotap and VendorNamespace are exclusive
+            if present.is_bit_set(29) && present.is_bit_set(30) {
+                return Err(Error::InvalidFormat);
             }
 
             // Need to move to radiotap namespace
@@ -193,8 +190,6 @@ impl Field for Header {
             } else if present.is_bit_set(30) {
                 present_count = 0;
                 vendor_namespace = true;
-                // We'll figure out what namespace it is later, just use none
-                kinds.push(Kind::VendorNamespace(None))
 
             // Need to stay in the same namespace
             } else {
@@ -225,6 +220,9 @@ pub struct VendorNamespace {
 
 impl Field for VendorNamespace {
     fn from_bytes(input: &[u8]) -> Result<VendorNamespace> {
+        if input.len() < 6 {
+            return Err(Error::InvalidLength);
+        }
         let mut cursor = Cursor::new(input);
         let mut oui = [0; 3];
         cursor.read_exact(&mut oui)?;
