@@ -166,6 +166,9 @@ impl<'a> Iterator for RadiotapIteratorIntoIter<'a> {
                             Ok(vns) => {
                                 start += kind.size();
                                 end += vns.skip_length as usize;
+                                if end > self.cursor.get_ref().len() {
+                                    return Some(Err(Error::IncompleteError));
+                                }
                                 kind = Kind::VendorNamespace(Some(vns));
                             }
                             Err(e) => return Some(Err(e)),
