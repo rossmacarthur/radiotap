@@ -143,8 +143,22 @@ pub struct Header {
     pub present: Vec<Kind>,
 }
 
+/// Layout information for fields that need not have a public decoder.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Layout {
+    Field(Kind),
+    Skip { align: u64, size: usize },
+    Stop,
+}
+
 impl Field for Header {
     fn from_bytes(input: &[u8]) -> Result<Header> {
+        Ok(Header::with_layout(input)?.0)
+    }
+}
+
+impl Header {
+    pub(crate) fn with_layout(input: &[u8]) -> Result<(Header, Vec<Layout>)> {
         let mut cursor = Cursor::new(input);
 
         let version = cursor.read_u8()?;
@@ -159,11 +173,18 @@ impl Field for Header {
         if input.len() < length as usize {
             return Err(Error::InvalidLength);
         }
+        // Presence words belong to the radiotap header, never to the frame.
+        if length < 8 {
+            return Err(Error::InvalidLength);
+        }
+        let mut cursor = Cursor::new(&input[..length as usize]);
+        cursor.set_position(4);
 
         let mut present;
-        let mut present_count = 0;
+        let mut first_namespace_word = true;
         let mut vendor_namespace = false;
         let mut kinds = Vec::new();
+        let mut layout = Vec::new();
 
         loop {
             present = cursor.read_u32::<LE>()?;
@@ -171,14 +192,26 @@ impl Field for Header {
             if !vendor_namespace {
                 for bit in 0..29 {
                     if present.is_bit_set(bit) {
-                        match Kind::new(present_count * 32 + bit) {
-                            Ok(kind) => {
-                                kinds.push(kind);
-                            }
-                            Err(Error::UnsupportedField) => {
-                                // Does not matter, we will just parse the ones we can
-                            }
-                            Err(e) => return Err(e),
+                        // Continued words describe indices >= 32. None have a
+                        // known layout here; do not wrap their index back to u8.
+                        if !first_namespace_word {
+                            layout.push(Layout::Stop);
+                            continue;
+                        }
+                        match bit {
+                            23 | 24 => layout.push(Layout::Skip { align: 2, size: 12 }),
+                            25 => layout.push(Layout::Skip { align: 2, size: 6 }),
+                            26 => layout.push(Layout::Skip { align: 1, size: 1 }),
+                            27 => layout.push(Layout::Skip { align: 2, size: 4 }),
+                            // TLV (28) and unknown layouts terminate traversal.
+                            _ => match Kind::new(bit) {
+                                Ok(kind) => {
+                                    kinds.push(kind);
+                                    layout.push(Layout::Field(kind));
+                                }
+                                Err(Error::UnsupportedField) => layout.push(Layout::Stop),
+                                Err(e) => return Err(e),
+                            },
                         }
                     }
                 }
@@ -186,19 +219,20 @@ impl Field for Header {
 
             // Need to move to radiotap namespace
             if present.is_bit_set(29) {
-                present_count = 0;
+                first_namespace_word = true;
                 vendor_namespace = false;
 
             // Need to move to vendor namespace
             } else if present.is_bit_set(30) {
-                present_count = 0;
+                first_namespace_word = true;
                 vendor_namespace = true;
                 // We'll figure out what namespace it is later, just use none
-                kinds.push(Kind::VendorNamespace(None))
+                kinds.push(Kind::VendorNamespace(None));
+                layout.push(Layout::Field(Kind::VendorNamespace(None)));
 
             // Need to stay in the same namespace
             } else {
-                present_count += 1;
+                first_namespace_word = false;
             }
 
             // More present words do not exist
@@ -207,12 +241,15 @@ impl Field for Header {
             }
         }
 
-        Ok(Header {
-            version,
-            length: length as usize,
-            size: cursor.position() as usize,
-            present: kinds,
-        })
+        Ok((
+            Header {
+                version,
+                length: length as usize,
+                size: cursor.position() as usize,
+                present: kinds,
+            },
+            layout,
+        ))
     }
 }
 

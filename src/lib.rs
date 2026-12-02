@@ -96,6 +96,7 @@ impl<T> Align for Cursor<T> {
 #[derive(Debug, Clone)]
 pub struct RadiotapIterator<'a> {
     header: Header,
+    layout: Vec<Layout>,
     data: &'a [u8],
 }
 
@@ -105,9 +106,16 @@ impl<'a> RadiotapIterator<'a> {
     }
 
     pub fn parse(input: &'a [u8]) -> Result<(RadiotapIterator<'a>, &'a [u8])> {
-        let header: Header = from_bytes(input)?;
+        let (header, layout) = Header::with_layout(input)?;
         let (data, rest) = input.split_at(header.length);
-        Ok((RadiotapIterator { header, data }, rest))
+        Ok((
+            RadiotapIterator {
+                header,
+                layout,
+                data,
+            },
+            rest,
+        ))
     }
 }
 
@@ -115,7 +123,7 @@ impl<'a> RadiotapIterator<'a> {
 #[doc(hidden)]
 #[derive(Debug, Clone)]
 pub struct RadiotapIteratorIntoIter<'a> {
-    present: Vec<Kind>,
+    present: Vec<Layout>,
     cursor: Cursor<&'a [u8]>,
 }
 
@@ -124,7 +132,7 @@ impl<'a> IntoIterator for &'a RadiotapIterator<'a> {
     type Item = Result<(Kind, &'a [u8])>;
 
     fn into_iter(self) -> Self::IntoIter {
-        let present = self.header.present.iter().rev().cloned().collect();
+        let present = self.layout.iter().rev().cloned().collect();
         let mut cursor = Cursor::new(self.data);
         cursor.set_position(self.header.size as u64);
         RadiotapIteratorIntoIter { present, cursor }
@@ -136,7 +144,7 @@ impl<'a> IntoIterator for RadiotapIterator<'a> {
     type Item = Result<(Kind, &'a [u8])>;
 
     fn into_iter(self) -> Self::IntoIter {
-        let present = self.header.present.iter().rev().cloned().collect();
+        let present = self.layout.iter().rev().cloned().collect();
         let mut cursor = Cursor::new(self.data);
         cursor.set_position(self.header.size as u64);
         RadiotapIteratorIntoIter { present, cursor }
@@ -147,37 +155,62 @@ impl<'a> Iterator for RadiotapIteratorIntoIter<'a> {
     type Item = Result<(Kind, &'a [u8])>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        match self.present.pop() {
-            Some(mut kind) => {
-                // Align the cursor to the current field's needed alignment.
-                self.cursor.align(kind.align());
+        match self.next_field() {
+            Ok(item) => item.map(Ok),
+            Err(error) => {
+                // After a short read the cursor cannot locate later fields.
+                // Report the original error once, then terminate permanently.
+                self.present.clear();
+                Some(Err(error))
+            }
+        }
+    }
+}
 
-                let mut start = self.cursor.position() as usize;
-                let mut end = start + kind.size();
+impl<'a> RadiotapIteratorIntoIter<'a> {
+    fn next_field(&mut self) -> Result<Option<(Kind, &'a [u8])>> {
+        while let Some(layout) = self.present.pop() {
+            match layout {
+                Layout::Stop => {
+                    self.present.clear();
+                    return Ok(None);
+                }
+                Layout::Skip { align, size } => {
+                    self.cursor.align(align);
+                    let end = self.cursor.position() as usize + size;
+                    if end > self.cursor.get_ref().len() {
+                        return Err(Error::IncompleteError);
+                    }
+                    self.cursor.set_position(end as u64);
+                }
+                Layout::Field(mut kind) => {
+                    // Align the cursor to the current field's needed alignment.
+                    self.cursor.align(kind.align());
 
-                // The header lied about how long the body was
-                if end > self.cursor.get_ref().len() {
-                    Some(Err(Error::IncompleteError))
-                } else {
-                    // Switching to a vendor namespace, and we don't know how to handle
-                    // so we just return the entire vendor namespace section
+                    let mut start = self.cursor.position() as usize;
+                    let mut end = start + kind.size();
+
+                    // The header lied about how long the body was
+                    if end > self.cursor.get_ref().len() {
+                        return Err(Error::IncompleteError);
+                    }
+                    // Return the entire payload of an unknown vendor namespace.
                     if kind == Kind::VendorNamespace(None) {
-                        match VendorNamespace::from_bytes(&self.cursor.get_ref()[start..end]) {
-                            Ok(vns) => {
-                                start += kind.size();
-                                end += vns.skip_length as usize;
-                                kind = Kind::VendorNamespace(Some(vns));
-                            }
-                            Err(e) => return Some(Err(e)),
+                        let vns = VendorNamespace::from_bytes(&self.cursor.get_ref()[start..end])?;
+                        start += kind.size();
+                        end += vns.skip_length as usize;
+                        if end > self.cursor.get_ref().len() {
+                            return Err(Error::IncompleteError);
                         }
+                        kind = Kind::VendorNamespace(Some(vns));
                     }
                     let data = &self.cursor.get_ref()[start..end];
                     self.cursor.set_position(end as u64);
-                    Some(Ok((kind, data)))
+                    return Ok(Some((kind, data)));
                 }
             }
-            None => None,
         }
+        Ok(None)
     }
 }
 
@@ -202,6 +235,8 @@ pub struct Radiotap {
     pub rate: Option<Rate>,
     pub channel: Option<Channel>,
     pub fhss: Option<FHSS>,
+    /// The first dBm antenna signal, including a per-antenna value when no
+    /// earlier signal is present. The iterator retains all repeated fields.
     pub antenna_signal: Option<AntennaSignal>,
     pub antenna_noise: Option<AntennaNoise>,
     pub lock_quality: Option<LockQuality>,
@@ -248,7 +283,9 @@ impl Radiotap {
                 Kind::Rate => radiotap.rate = from_bytes_some(data)?,
                 Kind::Channel => radiotap.channel = from_bytes_some(data)?,
                 Kind::FHSS => radiotap.fhss = from_bytes_some(data)?,
-                Kind::AntennaSignal => radiotap.antenna_signal = from_bytes_some(data)?,
+                Kind::AntennaSignal if radiotap.antenna_signal.is_none() => {
+                    radiotap.antenna_signal = from_bytes_some(data)?
+                }
                 Kind::AntennaNoise => radiotap.antenna_noise = from_bytes_some(data)?,
                 Kind::LockQuality => radiotap.lock_quality = from_bytes_some(data)?,
                 Kind::TxAttenuation => radiotap.tx_attenuation = from_bytes_some(data)?,
